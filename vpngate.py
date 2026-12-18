@@ -40,7 +40,7 @@ VPNGATE_MIRROR = os.environ.get(
     "VPNGATE_MIRROR",
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
 )
-WORKER_CHECK_URL = os.environ.get("CHECK_WORKER", "https://chk1.dnshe111.us.ci/check?sstp=vpn:vpn@")
+WORKER_CHECK_URL = os.environ.get("CHECK_WORKER", "https://a1.geo666.qzz.io/check?sstp=vpn:vpn@")
 CONCURRENCY = max(1, int(os.environ.get("CHECK_CONCURRENCY", "32")))
 CHECK_TIMEOUT = float(os.environ.get("CHECK_TIMEOUT", "90"))
 MAX_CHECK_NODES = int(os.environ.get("MAX_CHECK_NODES", "0"))
@@ -107,10 +107,12 @@ def fetch_vpngate():
         rows = parse_csv(resp.text)
         if rows:
             log("VPN GATE", f"主源(官方 API) 获取到 {len(rows)} 个原始节点")
-            return rows, "vpngate.net/api/iphone"
-        raise RuntimeError("官方 API 返回 0 行数据")
+            official = rows
+        else:
+            raise RuntimeError("官方 API 返回 0 行数据")
     except Exception as exc:
         log("VPN GATE", f"官方 API 获取失败: {exc}")
+        official = []
 
     try:
         log("VPN GATE", f"回退镜像: {VPNGATE_MIRROR}")
@@ -118,10 +120,14 @@ def fetch_vpngate():
         resp.raise_for_status()
         rows = parse_mirror_json(resp.json())
         if rows:
-            log("VPN GATE", f"回退源(镜像) 获取到 {len(rows)} 个原始节点")
-            return rows, "github-mirror"
+            log("VPN GATE", f"镜像源获取到 {len(rows)} 个原始节点")
+            merged = official + rows
+            log("VPN GATE", f"双源合并后 {len(merged)} 个原始节点 (去重在后续步骤)")
+            return merged, "official+mirror"
     except Exception as exc:
-        log("VPN GATE", f"回退镜像也失败: {exc}")
+        log("VPN GATE", f"镜像源获取失败: {exc}")
+    if official:
+        return official, "vpngate.net/api/iphone"
     die("VPN Gate 官方 API 与回退镜像均不可用, 数据源完全失败")
 
 def parse_csv(text):
@@ -199,6 +205,8 @@ def to_sstp_nodes(rows):
         if not host.endswith(".opengw.net"):
             host = f"{host}.opengw.net"
         nodes.append({"host": host, "port": port, "ip": r["ip"], "country": r["country_long"], "country_code": r["country_short"]})
+        if port != 443:
+            nodes.append({"host": host, "port": 443, "ip": r["ip"], "country": r["country_long"], "country_code": r["country_short"]})
     return nodes
 
 def dedupe(nodes):
@@ -263,11 +271,27 @@ def check_one(node, session):
         return out
 
 def check_all(nodes, session):
-    results = []
-    with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
-        futures = [pool.submit(check_one, n, session) for n in nodes]
-        for fut in as_completed(futures):
-            results.append(fut.result())
+    def run(batch):
+        out = []
+        with ThreadPoolExecutor(max_workers=CONCURRENCY) as pool:
+            futures = [pool.submit(check_one, n, session) for n in batch]
+            for fut in as_completed(futures):
+                out.append(fut.result())
+        return out
+    results = run(nodes)
+    failed = [r for r in results if not r.get("success")]
+    if failed:
+        log("CLOUDFLARE WORKER", f"第二轮复测失败节点: {len(failed)}")
+        retry = run(failed)
+        ok_hosts = {(r["host"], r["port"]) for r in retry if r.get("success")}
+        results = [r for r in results if r.get("success")] + [r for r in retry if (r["host"], r["port"]) in ok_hosts or not r.get("success")]
+        # 去掉复测后仍失败的重复项, 每 host:port 只留一条
+        seen = set(); deduped = []
+        for r in sorted(results, key=lambda x: 0 if x.get("success") else 1):
+            k = (r["host"], r["port"])
+            if k in seen: continue
+            seen.add(k); deduped.append(r)
+        results = deduped
     return results
 
 # ---------------------------------------------------------------------------
